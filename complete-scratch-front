@@ -1,0 +1,904 @@
+// ============================================================
+// SCRATCH ASSAY - MASTER SCRIPT v7.2 - AUTO w/ CLICK-TO-OVERRIDE OR FULL MANUAL
+// Jo Lab / Anvit Divekar
+//
+// FIXES IN THIS VERSION:
+// 1. CRITICAL: closeAllExcept() was closing previously-built
+//    cell_XY## composite windows every time it ran (once per XY in
+//    Step 2), because those windows weren't in the current XY's
+//    3-item protected list. This meant only the LAST XY processed
+//    ever made it into the final grid image - everything else got
+//    silently destroyed before grid assembly. Fixed by tracking a
+//    running list of all cell_XY## titles built so far and passing
+//    that in as an additional protected set every time
+//    closeAllExcept() is called.
+// 2. Replaced run("Tile") with explicit moveTo() positioning: the
+//    3 review windows are now stacked vertically at a fixed screen
+//    position on the left side, so they don't scatter across the
+//    screen or overlap the chat panel. Note: ImageJ macros cannot
+//    reposition the waitForUser dialog itself - only image windows
+//    - so the dialog will still appear at its default centered
+//    position, but the images behind it will now be predictable.
+//
+// (carries forward from v7.1: click-to-override flow, toUnscaled
+//  fix, ternary fix, array-return fix, full manual mode, progress
+//  in dialog titles, QC checks, resultRow fix, Close All clean
+//  slate)
+// ============================================================
+
+// --- ASK USER: AUTOMATION OR FULL MANUAL ---
+useAutomation = getBoolean(
+    "Run automated detection first?\n\n" +
+    "YES: auto-detect the migration front for all images, then review\n" +
+    "     each XY's 3 timepoints together - click any image you want\n" +
+    "     to correct, leave others alone.\n\n" +
+    "NO: fully manual - click a point on every single image yourself."
+);
+
+// --- QC THRESHOLDS ---
+flatlineHighMin   = 70;
+flatlineHighRange = 5;
+jumpThreshold     = 50;
+backwardThreshold = 20;
+
+// --- ROOT PATH ---
+rootPath = "Y:\\jo-lab\\anvitdivekar\\20260727_candidate_scratch_primary\\";
+channel = "CH4";
+numXYPositions = 24;
+gridCols = 6;
+gridRows = 4;
+
+// --- CONDITION CONFIG (NT only) ---
+displayCondition = newArray("NT");
+folderPrefix     = newArray("NT_i");
+
+t0FolderToken  = newArray("t0_best_01");
+t24FolderToken = newArray("t24_best_01");
+t48FolderToken = newArray("t48_best_01");
+
+timepointLabels = newArray("t0hr", "t24hr", "t48hr");
+timepointHours  = newArray(0, 24, 48);
+numTimepoints = 3;
+
+// --- AUTO-DETECTION ANALYSIS VARIABLES (used only if useAutomation) ---
+sliceSize = 0.05;
+minDensityThreshold = 8;
+windowSize = 5;
+particleSizeMin = 10;
+particleSizeMax = 200;
+circularityMin = 0.3;
+
+// --- SHARED PREPROCESSING VARIABLES ---
+bgSigma = 30;
+lineWidth = 3;
+
+// --- LAYOUT VARIABLES ---
+withinCellGap = 4;
+cellLabelHeight = 24;
+cellGap = 16;
+gridMargin = 20;
+titleHeight = 50;
+
+// --- REVIEW WINDOW STACK POSITION (fixed, left side of screen) ---
+reviewStackX = 50;
+reviewStackY0 = 40;
+reviewStackYStep = 330;
+
+// --- PROGRESS TRACKING ---
+totalImages = numXYPositions * numTimepoints * displayCondition.length;
+imagesDone = 0;
+
+if (gridRows * gridCols != numXYPositions) {
+    exit("ERROR: gridRows x gridCols != numXYPositions");
+}
+
+// ============================================================
+// CLEAN SLATE
+// ============================================================
+if (nImages > 0) {
+    proceed = getBoolean("There are " + nImages + " image window(s) currently open. " +
+        "They will ALL be closed before starting.\n\nClick Yes to close and continue.");
+    if (!proceed) exit("Cancelled by user.");
+}
+run("Close All");
+
+run("Clear Results");
+resultRow = 0;
+
+failureLog = newArray(0);
+qcLog = newArray(0);
+
+// ============================================================
+// LOOP OVER CONDITIONS (currently just NT)
+// ============================================================
+for (c = 0; c < displayCondition.length; c++) {
+
+    condName = displayCondition[c];
+    basePath = rootPath + condName + "\\";
+    tpTokens = newArray(t0FolderToken[c], t24FolderToken[c], t48FolderToken[c]);
+
+    modeLabel = " (FULL MANUAL)";
+    if (useAutomation) modeLabel = " (AUTO + CLICK-TO-OVERRIDE)";
+
+    print("");
+    print("============================================================");
+    print("CONDITION: " + condName + modeLabel);
+    print("============================================================");
+
+    percentTable = newArray(numXYPositions * numTimepoints);
+    qcExcluded = newArray(numXYPositions * numTimepoints);
+    qcReason = newArray(numXYPositions * numTimepoints);
+    failedCount = 0;
+
+    cellTitles = newArray(numXYPositions);
+    // FIX: running list of ALL cell_XY## windows built so far this
+    // condition, so closeAllExcept() never destroys previously-built
+    // cells.
+    builtCellTitles = newArray(0);
+
+    imgWidth = 0;
+    imgHeight = 0;
+
+    qcRowBase = resultRow;
+
+    for (idx = 0; idx < numXYPositions; idx++) {
+        xy = idx + 1;
+        xyString = "" + xy;
+        if (xy < 10) xyString = "0" + xyString;
+
+        isBottomUp = (xy % 2 == 0);
+        processedTitles = newArray(numTimepoints);
+        xyPercents = newArray(numTimepoints);
+        xyFilePaths = newArray(numTimepoints);
+
+        // ------------------------------------------------------
+        // STEP 1: process all 3 timepoints for this XY
+        // ------------------------------------------------------
+        for (t = 0; t < numTimepoints; t++) {
+            folderName = folderPrefix[c] + "_" + tpTokens[t];
+            filePath = basePath + folderName + "\\XY" + xyString + "\\Imageq_XY" + xyString + "_" + channel + ".tif";
+            xyFilePaths[t] = filePath;
+
+            percentValue = NaN;
+
+            if (!File.exists(filePath)) {
+                print("WARNING: File not found, skipping: " + filePath);
+                failureLog = appendArray(failureLog, condName + " | XY" + xyString + " | " + timepointLabels[t] + " | file not found");
+                imagesDone = imagesDone + 1;
+                processedTitles[t] = "";
+                xyPercents[t] = NaN;
+                continue;
+            }
+
+            open(filePath);
+            originalImg = getTitle();
+
+            progressLabel = "XY" + xyString + " (" + xy + "/" + numXYPositions + ") - " +
+                             (imagesDone) + "/" + totalImages + " images done";
+
+            if (useAutomation) {
+                resultArr = processImage(originalImg, sliceSize, minDensityThreshold, windowSize,
+                                          particleSizeMin, particleSizeMax, circularityMin, bgSigma,
+                                          lineWidth, isBottomUp);
+            } else {
+                resultArr = manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progressLabel, timepointLabels[t]);
+            }
+
+            yPos = resultArr[0];
+            percentValue = resultArr[1];
+
+            if (isOpen("annotated")) {
+                selectWindow("annotated");
+                annotatedTitle = "xy" + xyString + "_" + timepointLabels[t];
+                if (isOpen(annotatedTitle)) closeIfOpen(annotatedTitle);
+                rename(annotatedTitle);
+                processedTitles[t] = annotatedTitle;
+
+                imgWidth = getWidth();
+                imgHeight = getHeight();
+            } else {
+                print("ERROR: 'annotated' window missing for XY" + xyString + " " + timepointLabels[t] + " -- skipping.");
+                failureLog = appendArray(failureLog, condName + " | XY" + xyString + " | " + timepointLabels[t] + " | processing error: annotated window missing");
+                percentValue = NaN;
+                processedTitles[t] = "";
+            }
+
+            if (isNaN(percentValue) || percentValue == -1) {
+                failedCount = failedCount + 1;
+                if (percentValue == -1) percentValue = NaN;
+            }
+
+            xyPercents[t] = percentValue;
+
+            closeIfOpen("processing");
+            closeIfOpen(originalImg);
+
+            imagesDone = imagesDone + 1;
+        }
+
+        // ------------------------------------------------------
+        // STEP 2 (AUTOMATION ONLY): fixed-position review + click-to-override
+        // ------------------------------------------------------
+        if (useAutomation) {
+
+            // FIX: protect this XY's 3 windows AND every previously-built
+            // cell_XY## composite from being closed.
+            protectedTitles = newArray(0);
+            for (t = 0; t < numTimepoints; t++) protectedTitles = appendArray(protectedTitles, processedTitles[t]);
+            for (b = 0; b < builtCellTitles.length; b++) protectedTitles = appendArray(protectedTitles, builtCellTitles[b]);
+            closeAllExcept(protectedTitles);
+
+            openCount = 0;
+            for (t = 0; t < numTimepoints; t++) {
+                if (processedTitles[t] != "" && isOpen(processedTitles[t])) openCount++;
+            }
+
+            if (openCount > 0) {
+                // FIX: stack the 3 windows vertically at a fixed screen
+                // position instead of using run("Tile").
+                stackY = reviewStackY0;
+                for (t = 0; t < numTimepoints; t++) {
+                    if (processedTitles[t] != "" && isOpen(processedTitles[t])) {
+                        selectWindow(processedTitles[t]);
+                        moveTo(reviewStackX, stackY);
+                        stackY = stackY + reviewStackYStep;
+                    }
+                }
+
+                for (t = 0; t < numTimepoints; t++) {
+                    if (processedTitles[t] != "" && isOpen(processedTitles[t])) selectWindow(processedTitles[t]);
+                }
+                setTool("point");
+
+                reviewLabel = "XY" + xyString + " (" + xy + "/" + numXYPositions + ") - " +
+                               imagesDone + "/" + totalImages + " images done";
+
+                waitForUser(reviewLabel,
+                    "Auto-detected lines shown for t0/t24/t48 (stacked on the left).\n\n" +
+                    "To correct any image, click ONE point on it at the true\n" +
+                    "migration front. Leave images alone to keep their\n" +
+                    "auto-detected line.\n\n" +
+                    "Click OK when done.");
+
+                for (t = 0; t < numTimepoints; t++) {
+                    if (processedTitles[t] == "" || !isOpen(processedTitles[t])) continue;
+
+                    selectWindow(processedTitles[t]);
+                    if (selectionType() == 10) {
+                        getSelectionCoordinates(xpts, ypts);
+                        clickedY = ypts[0];
+                        run("Select None");
+
+                        closeIfOpen(processedTitles[t]);
+                        open(xyFilePaths[t]);
+                        rawTitle = getTitle();
+
+                        newPercent = applyOverrideLine(rawTitle, clickedY, bgSigma, lineWidth, isBottomUp);
+
+                        if (isOpen("annotated")) {
+                            selectWindow("annotated");
+                            annotatedTitle = "xy" + xyString + "_" + timepointLabels[t];
+                            if (isOpen(annotatedTitle)) closeIfOpen(annotatedTitle);
+                            rename(annotatedTitle);
+                            processedTitles[t] = annotatedTitle;
+                            xyPercents[t] = newPercent;
+                            print("XY" + xyString + " | " + timepointLabels[t] + " | OVERRIDDEN (clicked) | percent=" + d2s(newPercent, 2));
+                        } else {
+                            print("WARNING: override failed to produce annotated window for XY" + xyString + " " + timepointLabels[t] + " - keeping original auto value.");
+                        }
+
+                        closeIfOpen(rawTitle);
+                    } else {
+                        run("Select None");
+                    }
+                }
+            }
+        }
+
+        // Log final values for this XY
+        for (t = 0; t < numTimepoints; t++) {
+            v = xyPercents[t];
+            if (isNaN(v)) {
+                print("XY" + xyString + " | " + timepointLabels[t] + " | NO DATA");
+            } else {
+                print("XY" + xyString + " | " + timepointLabels[t] + " | percent=" + d2s(v, 2));
+            }
+        }
+
+        // Write into percentTable / Results
+        for (t = 0; t < numTimepoints; t++) {
+            percentTable[idx * numTimepoints + t] = xyPercents[t];
+            qcReason[idx * numTimepoints + t] = "";
+
+            row = qcRowBase + (idx * numTimepoints) + t;
+            setResult("Condition", row, condName);
+            setResult("XY", row, xyString);
+            setResult("Timepoint", row, timepointLabels[t]);
+            setResult("Percent", row, xyPercents[t]);
+            resultRow++;
+        }
+
+        // ------------------------------------------------------
+        // STEP 3: build this XY's cell strip
+        // ------------------------------------------------------
+        validInCell = 0;
+        for (t = 0; t < numTimepoints; t++) {
+            if (processedTitles[t] != "" && processedTitles[t] != 0) validInCell++;
+        }
+
+        if (validInCell == 0) {
+            cellTitles[idx] = "";
+        } else {
+            cellWidth = (imgWidth * numTimepoints) + (withinCellGap * (numTimepoints - 1));
+            cellHeight = imgHeight + cellLabelHeight;
+
+            newImage("cell_XY" + xyString, "RGB white", cellWidth, cellHeight, 1);
+            cellCanvas = getTitle();
+
+            xOff = 0;
+            for (t = 0; t < numTimepoints; t++) {
+                if (processedTitles[t] == "" || processedTitles[t] == 0 || !isOpen(processedTitles[t])) {
+                    xOff = xOff + imgWidth + withinCellGap;
+                    continue;
+                }
+                selectWindow(processedTitles[t]);
+                run("Select All");
+                run("Copy");
+
+                selectWindow(cellCanvas);
+                makeRectangle(xOff, 0, imgWidth, imgHeight);
+                run("Paste");
+                run("Select None");
+
+                xOff = xOff + imgWidth + withinCellGap;
+                close(processedTitles[t]);
+            }
+
+            selectWindow(cellCanvas);
+            setColor(0, 0, 0);
+            setFont("SansSerif", 16, "bold");
+            labelText = "(XY" + xyString + ")";
+            labelWidth = getStringWidth(labelText);
+            drawString(labelText, (cellWidth / 2) - (labelWidth / 2), imgHeight + 18);
+
+            cellTitles[idx] = cellCanvas;
+            // FIX: track this cell so future closeAllExcept() calls protect it
+            builtCellTitles = appendArray(builtCellTitles, cellCanvas);
+        }
+    }
+
+    // ============================================================
+    // QC SANITY CHECKS
+    // ============================================================
+    for (idx = 0; idx < numXYPositions; idx++) {
+        xy = idx + 1;
+        xyString = "" + xy;
+        if (xy < 10) xyString = "0" + xyString;
+
+        v0 = percentTable[idx*numTimepoints + 0];
+        v1 = percentTable[idx*numTimepoints + 1];
+        v2 = percentTable[idx*numTimepoints + 2];
+
+        if (!isNaN(v0) && !isNaN(v1) && !isNaN(v2)) {
+            maxV = maxOf(maxOf(v0, v1), v2);
+            minV = minOf(minOf(v0, v1), v2);
+            rangeV = maxV - minV;
+            if (v0 >= flatlineHighMin && rangeV <= flatlineHighRange) {
+                qcExcluded[idx*numTimepoints+0] = 1;
+                qcExcluded[idx*numTimepoints+1] = 1;
+                qcExcluded[idx*numTimepoints+2] = 1;
+                msg = "HIGH FLATLINE (t0=" + d2s(v0,1) + "%, range=" + d2s(rangeV,1) + "pts) - all 3 timepoints excluded";
+                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
+                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
+                qcReason[idx*numTimepoints+0] = "high flatline";
+                qcReason[idx*numTimepoints+1] = "high flatline";
+                qcReason[idx*numTimepoints+2] = "high flatline";
+            }
+        }
+
+        if (!isNaN(v0) && !isNaN(v1)) {
+            diff = v1 - v0;
+            if (abs(diff) > jumpThreshold) {
+                qcExcluded[idx*numTimepoints+1] = 1;
+                msg = "IMPLAUSIBLE JUMP t0->t24 (" + d2s(v0,1) + "% -> " + d2s(v1,1) + "%, delta=" + d2s(diff,1) + "pts) - t24 excluded";
+                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
+                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
+                qcReason[idx*numTimepoints+1] = qcReason[idx*numTimepoints+1] + ";jump t0-t24";
+            } else if ((v0 - v1) > backwardThreshold) {
+                qcExcluded[idx*numTimepoints+1] = 1;
+                msg = "MIGRATION WENT BACKWARD t0->t24 (" + d2s(v0,1) + "% -> " + d2s(v1,1) + "%) - t24 excluded";
+                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
+                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
+                qcReason[idx*numTimepoints+1] = qcReason[idx*numTimepoints+1] + ";backward t0-t24";
+            }
+        }
+
+        if (!isNaN(v1) && !isNaN(v2)) {
+            diff2 = v2 - v1;
+            if (abs(diff2) > jumpThreshold) {
+                qcExcluded[idx*numTimepoints+2] = 1;
+                msg = "IMPLAUSIBLE JUMP t24->t48 (" + d2s(v1,1) + "% -> " + d2s(v2,1) + "%, delta=" + d2s(diff2,1) + "pts) - t48 excluded";
+                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
+                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
+                qcReason[idx*numTimepoints+2] = qcReason[idx*numTimepoints+2] + ";jump t24-t48";
+            } else if ((v1 - v2) > backwardThreshold) {
+                qcExcluded[idx*numTimepoints+2] = 1;
+                msg = "MIGRATION WENT BACKWARD t24->t48 (" + d2s(v1,1) + "% -> " + d2s(v2,1) + "%) - t48 excluded";
+                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
+                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
+                qcReason[idx*numTimepoints+2] = qcReason[idx*numTimepoints+2] + ";backward t24-t48";
+            }
+        }
+    }
+
+    for (idx = 0; idx < numXYPositions; idx++) {
+        for (t = 0; t < numTimepoints; t++) {
+            row = qcRowBase + (idx * numTimepoints) + t;
+            flag = qcExcluded[idx*numTimepoints+t];
+            if (flag == 1) {
+                setResult("QC_Excluded", row, "YES");
+                setResult("QC_Reason", row, qcReason[idx*numTimepoints+t]);
+            } else {
+                setResult("QC_Excluded", row, "NO");
+                setResult("QC_Reason", row, "");
+            }
+        }
+    }
+    updateResults();
+
+    // ============================================================
+    // ASSEMBLE GRID IMAGE
+    // ============================================================
+    cellWidthFinal = (imgWidth * numTimepoints) + (withinCellGap * (numTimepoints - 1));
+    cellHeightFinal = imgHeight + cellLabelHeight;
+
+    gridContentWidth = (cellWidthFinal * gridCols) + (cellGap * (gridCols - 1));
+    gridContentHeight = (cellHeightFinal * gridRows) + (cellGap * (gridRows - 1));
+
+    canvasWidth = gridContentWidth + (gridMargin * 2);
+    canvasHeight = gridContentHeight + (gridMargin * 2) + titleHeight;
+
+    newImage("FullGrid_" + condName, "RGB white", canvasWidth, canvasHeight, 1);
+    fullGrid = getTitle();
+
+    setColor(0, 0, 0);
+    setFont("SansSerif", 28, "bold");
+    titleText = condName;
+    titleWidth = getStringWidth(titleText);
+    drawString(titleText, canvasWidth - titleWidth - gridMargin, titleHeight - 15);
+
+    for (idx = 0; idx < numXYPositions; idx++) {
+        cellTitle = cellTitles[idx];
+        if (cellTitle == "" || !isOpen(cellTitle)) continue;
+
+        row = floor(idx / gridCols);
+        col = idx % gridCols;
+
+        xPos = gridMargin + (col * (cellWidthFinal + cellGap));
+        yPos = titleHeight + gridMargin + (row * (cellHeightFinal + cellGap));
+
+        selectWindow(cellTitle);
+        run("Select All");
+        run("Copy");
+
+        selectWindow(fullGrid);
+        makeRectangle(xPos, yPos, cellWidthFinal, cellHeightFinal);
+        run("Paste");
+        run("Select None");
+
+        close(cellTitle);
+    }
+
+    selectWindow(fullGrid);
+    run("Select None");
+    print("GRID PANEL COMPLETE: " + fullGrid);
+
+    // ============================================================
+    // SUMMARY STATS + MIGRATION RATES
+    // ============================================================
+    meanPerTimepoint = newArray(numTimepoints);
+
+    print("");
+    print("--- Summary stats: " + condName + " (QC-excluded values omitted) ---");
+    for (t = 0; t < numTimepoints; t++) {
+        values = newArray(0);
+        for (idx = 0; idx < numXYPositions; idx++) {
+            v = percentTable[idx * numTimepoints + t];
+            excl = qcExcluded[idx * numTimepoints + t];
+            if (!isNaN(v) && excl == 0) values = appendArray(values, v);
+        }
+
+        n = values.length;
+        if (n == 0) {
+            print(timepointLabels[t] + ":  No valid data.");
+            meanPerTimepoint[t] = NaN;
+            continue;
+        }
+
+        sum = 0;
+        for (i = 0; i < n; i++) sum += values[i];
+        mean = sum / n;
+
+        sortedVals = Array.copy(values);
+        Array.sort(sortedVals);
+        if (n % 2 == 0) {
+            median = (sortedVals[n/2 - 1] + sortedVals[n/2]) / 2;
+        } else {
+            median = sortedVals[floor(n/2)];
+        }
+
+        sqDiffSum = 0;
+        for (i = 0; i < n; i++) sqDiffSum += (values[i] - mean) * (values[i] - mean);
+        stdev = 0;
+        if (n > 1) stdev = sqrt(sqDiffSum / (n - 1));
+
+        meanPerTimepoint[t] = mean;
+
+        print(timepointLabels[t] + ":  mean=" + d2s(mean, 2) + "%   median=" + d2s(median, 2) +
+              "%   stdev=" + d2s(stdev, 2) + "%   n=" + n);
+    }
+
+    print("");
+    print("Rate of migration (" + condName + "), % change per hour, based on mean values:");
+    for (t = 1; t < numTimepoints; t++) {
+        if (isNaN(meanPerTimepoint[t]) || isNaN(meanPerTimepoint[t-1])) {
+            print(timepointLabels[t-1] + " -> " + timepointLabels[t] + ": insufficient data");
+            continue;
+        }
+        percentDiff = meanPerTimepoint[t] - meanPerTimepoint[t-1];
+        hourDiff = timepointHours[t] - timepointHours[t-1];
+        ratePerHour = percentDiff / hourDiff;
+
+        print(timepointLabels[t-1] + " -> " + timepointLabels[t] + ":  +" + d2s(percentDiff, 2) +
+              " pts over " + hourDiff + " hr  =  " + d2s(ratePerHour, 3) + " %/hr");
+    }
+
+    firstT = 0;
+    lastT = numTimepoints - 1;
+    if (!isNaN(meanPerTimepoint[firstT]) && !isNaN(meanPerTimepoint[lastT])) {
+        totalMeanDiff = meanPerTimepoint[lastT] - meanPerTimepoint[firstT];
+        totalHours = timepointHours[lastT] - timepointHours[firstT];
+        print("TOTAL AVG CHANGE (" + condName + "): +" + d2s(totalMeanDiff, 2) + " pts over " + totalHours + " hr  (" +
+              d2s(totalMeanDiff / totalHours, 3) + " %/hr)");
+    } else {
+        print("TOTAL AVG CHANGE (" + condName + "): insufficient data");
+    }
+
+    perXYDiffs = newArray(0);
+    for (idx = 0; idx < numXYPositions; idx++) {
+        vFirst = percentTable[idx * numTimepoints + firstT];
+        vLast = percentTable[idx * numTimepoints + lastT];
+        exclFirst = qcExcluded[idx * numTimepoints + firstT];
+        exclLast = qcExcluded[idx * numTimepoints + lastT];
+        if (!isNaN(vFirst) && !isNaN(vLast) && exclFirst == 0 && exclLast == 0) {
+            perXYDiffs = appendArray(perXYDiffs, vLast - vFirst);
+        }
+    }
+
+    if (perXYDiffs.length > 0) {
+        sumDiff = 0;
+        for (i = 0; i < perXYDiffs.length; i++) sumDiff += perXYDiffs[i];
+        avgDiff = sumDiff / perXYDiffs.length;
+
+        sqDiffSum2 = 0;
+        for (i = 0; i < perXYDiffs.length; i++) sqDiffSum2 += (perXYDiffs[i] - avgDiff) * (perXYDiffs[i] - avgDiff);
+        stdevDiff = 0;
+        if (perXYDiffs.length > 1) stdevDiff = sqrt(sqDiffSum2 / (perXYDiffs.length - 1));
+
+        print("Average per-XY total change (" + condName + "): +" + d2s(avgDiff, 2) + " pts (stdev=" + d2s(stdevDiff, 2) + ")");
+    } else {
+        print("Average per-XY total change (" + condName + "): insufficient data");
+    }
+}
+
+// ============================================================
+// FINAL CONSOLIDATED SUMMARIES
+// ============================================================
+print("");
+print("============================================================");
+print("ALL CONDITIONS COMPLETE");
+print("============================================================");
+
+print("");
+print("--- PROCESSING FAILURE SUMMARY (" + failureLog.length + " total) ---");
+if (failureLog.length == 0) {
+    print("None.");
+} else {
+    for (i = 0; i < failureLog.length; i++) print(failureLog[i]);
+}
+
+print("");
+print("--- QC EXCLUSION SUMMARY (" + qcLog.length + " total) ---");
+if (qcLog.length == 0) {
+    print("None.");
+} else {
+    for (i = 0; i < qcLog.length; i++) print(qcLog[i]);
+}
+
+// ============================================================
+// HELPER FUNCTIONS
+// ============================================================
+
+function closeIfOpen(title) {
+    if (title != "" && isOpen(title)) {
+        selectWindow(title);
+        close();
+    }
+}
+
+function closeAllExcept(keepTitles) {
+    imgList = getList("image.titles");
+    for (i = 0; i < imgList.length; i++) {
+        title = imgList[i];
+        keep = false;
+        for (k = 0; k < keepTitles.length; k++) {
+            if (keepTitles[k] == title) keep = true;
+        }
+        if (!keep) {
+            selectWindow(title);
+            close();
+        }
+    }
+}
+
+function appendArray(arr, value) {
+    newArr = newArray(arr.length + 1);
+    for (i = 0; i < arr.length; i++) newArr[i] = arr[i];
+    newArr[arr.length] = value;
+    return newArr;
+}
+
+function applyOverrideLine(originalImg, clickedY, bgSigma, lineWidth, isBottomUp) {
+
+    selectWindow(originalImg);
+    run("Duplicate...", "title=processing");
+    selectWindow("processing");
+
+    run("Duplicate...", "title=background");
+    run("Gaussian Blur...", "sigma=" + bgSigma);
+    selectWindow("processing");
+    imageCalculator("Subtract", "processing", "background");
+    close("background");
+
+    run("Enhance Contrast...", "saturated=0.35 normalize");
+    run("8-bit");
+
+    selectWindow(originalImg);
+    run("Duplicate...", "title=annotated");
+    run("RGB Color");
+    imgH = getHeight();
+    imgW = getWidth();
+
+    selectWindow("processing");
+    close();
+
+    selectWindow("annotated");
+    makeLine(0, clickedY, imgW, clickedY);
+    Overlay.addSelection("red", lineWidth);
+    Overlay.show();
+    run("Select None");
+
+    run("Flatten");
+    flattenedTitle = getTitle();
+    close("annotated");
+    selectWindow(flattenedTitle);
+    rename("annotated");
+
+    if (!isBottomUp) {
+        percentOccupied = (clickedY / imgH) * 100;
+    } else {
+        percentOccupied = ((imgH - clickedY) / imgH) * 100;
+    }
+
+    setColor(255, 0, 0);
+    setFont("SansSerif", 20, "bold");
+    labelText = d2s(percentOccupied, 1) + "%";
+    labelWidth2 = getStringWidth(labelText);
+    drawString(labelText, (imgW / 2) - (labelWidth2 / 2), imgH - 15);
+
+    return percentOccupied;
+}
+
+function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progressLabel, tpLabel) {
+
+    selectWindow(originalImg);
+    run("Duplicate...", "title=processing");
+    selectWindow("processing");
+
+    run("Duplicate...", "title=background");
+    run("Gaussian Blur...", "sigma=" + bgSigma);
+    selectWindow("processing");
+    imageCalculator("Subtract", "processing", "background");
+    close("background");
+
+    run("Enhance Contrast...", "saturated=0.35 normalize");
+    run("8-bit");
+
+    selectWindow(originalImg);
+    run("Duplicate...", "title=annotated");
+    run("RGB Color");
+    imgH = getHeight();
+    imgW = getWidth();
+
+    selectWindow("processing");
+    close();
+
+    selectWindow("annotated");
+    run("Select None");
+    setTool("point");
+
+    orientHint = "top edge";
+    if (isBottomUp) orientHint = "bottom edge";
+
+    waitForUser(progressLabel + " - " + tpLabel,
+        "Click migration front, then OK. (Gap toward " + orientHint + ")\n" +
+        "Click OK without clicking a point to SKIP this image.");
+
+    if (selectionType() == -1) {
+        run("Select None");
+        return newArray(-1, -1);
+    }
+
+    getSelectionCoordinates(xpoints, ypoints);
+    clickedY = ypoints[0];
+    run("Select None");
+
+    makeLine(0, clickedY, imgW, clickedY);
+    Overlay.addSelection("red", lineWidth);
+    Overlay.show();
+    run("Select None");
+
+    run("Flatten");
+    flattenedTitle = getTitle();
+    close("annotated");
+    selectWindow(flattenedTitle);
+    rename("annotated");
+
+    if (!isBottomUp) {
+        percentOccupied = (clickedY / imgH) * 100;
+    } else {
+        percentOccupied = ((imgH - clickedY) / imgH) * 100;
+    }
+
+    setColor(255, 0, 0);
+    setFont("SansSerif", 20, "bold");
+    labelText = d2s(percentOccupied, 1) + "%";
+    labelWidth2 = getStringWidth(labelText);
+    drawString(labelText, (imgW / 2) - (labelWidth2 / 2), imgH - 15);
+
+    return newArray(clickedY, percentOccupied);
+}
+
+function processImage(originalImg, sliceSize, minDensityThreshold, windowSize, particleSizeMin,
+                       particleSizeMax, circularityMin, bgSigma, lineWidth, isBottomUp) {
+
+    selectWindow(originalImg);
+    run("Duplicate...", "title=processing");
+    selectWindow("processing");
+
+    run("Duplicate...", "title=background");
+    run("Gaussian Blur...", "sigma=" + bgSigma);
+    selectWindow("processing");
+    imageCalculator("Subtract", "processing", "background");
+    close("background");
+
+    run("Enhance Contrast...", "saturated=0.35 normalize");
+    run("8-bit");
+    setAutoThreshold("Triangle dark");
+    run("Convert to Mask");
+    run("Open", "");
+
+    run("Set Measurements...", "area centroid redirect=None decimal=3");
+    run("Analyze Particles...", "size=" + particleSizeMin + "-" + particleSizeMax +
+        " circularity=" + circularityMin + "-1.00 pixel display clear");
+
+    selectWindow(originalImg);
+    run("Duplicate...", "title=annotated");
+    run("RGB Color");
+    imgH = getHeight();
+    imgW = getWidth();
+
+    if (nResults == 0) {
+        selectWindow("annotated");
+        setColor(255, 0, 0);
+        setFont("SansSerif", 24, "bold");
+        drawString("NO DATA", (imgW / 2) - (getStringWidth("NO DATA") / 2), imgH / 2);
+        setFont("SansSerif", 14, "bold");
+        drawString("(0 particles detected)", (imgW / 2) - (getStringWidth("(0 particles detected)") / 2), (imgH / 2) + 24);
+        selectWindow("processing");
+        close();
+        return newArray(-1, -1);
+    }
+
+    yValues = newArray(nResults);
+    for (i = 0; i < nResults; i++) yValues[i] = getResult("Y", i);
+    yValuesSorted = Array.copy(yValues);
+    Array.sort(yValuesSorted);
+
+    minY = yValuesSorted[0];
+    maxY = yValuesSorted[nResults - 1];
+
+    numSlices = Math.ceil((maxY - minY) / sliceSize);
+    sliceStarts = newArray(numSlices);
+    sliceCounts = newArray(numSlices);
+
+    for (s = 0; s < numSlices; s++) {
+        sliceStarts[s] = minY + (s * sliceSize);
+        sliceCounts[s] = 0;
+    }
+
+    for (i = 0; i < nResults; i++) {
+        y = getResult("Y", i);
+        sliceIndex = floor((y - minY) / sliceSize);
+        if (sliceIndex >= numSlices) sliceIndex = numSlices - 1;
+        if (sliceIndex >= 0 && sliceIndex < numSlices) sliceCounts[sliceIndex]++;
+    }
+
+    migrationFrontSliceIndex = -1;
+
+    if (!isBottomUp) {
+        for (s = numSlices - windowSize; s >= 0; s--) {
+            windowSum = 0;
+            for (w = 0; w < windowSize; w++) windowSum += sliceCounts[s + w];
+            windowAvg = windowSum / windowSize;
+            if (windowAvg >= minDensityThreshold) { migrationFrontSliceIndex = s; s = -1; }
+        }
+        if (migrationFrontSliceIndex == -1) migrationFrontSliceIndex = 0;
+    } else {
+        for (s = 0; s <= numSlices - windowSize; s++) {
+            windowSum = 0;
+            for (w = 0; w < windowSize; w++) windowSum += sliceCounts[s + w];
+            windowAvg = windowSum / windowSize;
+            if (windowAvg >= minDensityThreshold) { migrationFrontSliceIndex = s; s = numSlices; }
+        }
+        if (migrationFrontSliceIndex == -1) migrationFrontSliceIndex = numSlices - 1;
+    }
+
+    frontCellYValues = newArray(0);
+    for (i = 0; i < nResults; i++) {
+        y = getResult("Y", i);
+        sliceIndex = floor((y - minY) / sliceSize);
+        if (sliceIndex >= numSlices) sliceIndex = numSlices - 1;
+        if (sliceIndex == migrationFrontSliceIndex) frontCellYValues = appendArray(frontCellYValues, y);
+    }
+
+    avgMigrationY = 0;
+    for (i = 0; i < frontCellYValues.length; i++) avgMigrationY += frontCellYValues[i];
+    if (frontCellYValues.length > 0) {
+        avgMigrationY = avgMigrationY / frontCellYValues.length;
+    } else {
+        avgMigrationY = sliceStarts[migrationFrontSliceIndex];
+    }
+
+    selectWindow("annotated");
+    avgMigrationY_px = avgMigrationY;
+    dummyX = 0;
+    toUnscaled(dummyX, avgMigrationY_px);
+
+    makeLine(0, avgMigrationY_px, imgW, avgMigrationY_px);
+    Overlay.addSelection("red", lineWidth);
+    Overlay.show();
+    run("Select None");
+
+    run("Flatten");
+    flattenedTitle = getTitle();
+    close("annotated");
+    selectWindow(flattenedTitle);
+    rename("annotated");
+
+    if (!isBottomUp) {
+        percentOccupied = (avgMigrationY_px / imgH) * 100;
+    } else {
+        percentOccupied = ((imgH - avgMigrationY_px) / imgH) * 100;
+    }
+
+    setColor(255, 0, 0);
+    setFont("SansSerif", 20, "bold");
+    labelText = d2s(percentOccupied, 1) + "%";
+    labelWidth2 = getStringWidth(labelText);
+    drawString(labelText, (imgW / 2) - (labelWidth2 / 2), imgH - 15);
+
+    selectWindow("processing");
+    close();
+    return newArray(avgMigrationY_px, percentOccupied);
+}
