@@ -1,37 +1,41 @@
 // ============================================================
-// SCRATCH ASSAY - MASTER SCRIPT v7.2 - AUTO w/ CLICK-TO-OVERRIDE OR FULL MANUAL
+// SCRATCH ASSAY - MASTER SCRIPT v8 - COMBINED-STRIP REVIEW
 // Jo Lab / Anvit Divekar
 //
-// FIXES IN THIS VERSION:
-// 1. CRITICAL: closeAllExcept() was closing previously-built
-//    cell_XY## composite windows every time it ran (once per XY in
-//    Step 2), because those windows weren't in the current XY's
-//    3-item protected list. This meant only the LAST XY processed
-//    ever made it into the final grid image - everything else got
-//    silently destroyed before grid assembly. Fixed by tracking a
-//    running list of all cell_XY## titles built so far and passing
-//    that in as an additional protected set every time
-//    closeAllExcept() is called.
-// 2. Replaced run("Tile") with explicit moveTo() positioning: the
-//    3 review windows are now stacked vertically at a fixed screen
-//    position on the left side, so they don't scatter across the
-//    screen or overlap the chat panel. Note: ImageJ macros cannot
-//    reposition the waitForUser dialog itself - only image windows
-//    - so the dialog will still appear at its default centered
-//    position, but the images behind it will now be predictable.
+// CHANGES IN THIS VERSION:
+// 1. Replaced the 3-separate-window review with a SINGLE combined
+//    strip image (t0|t24|t48 side by side, like the final grid
+//    cell) shown at one fixed screen position - no more window
+//    stacking/geometry problems.
+// 2. The strip is auto-scaled DOWN for display to fit the screen
+//    (reviewStripMaxWidth), but overrides are always computed and
+//    applied at full resolution (click position is converted back
+//    via the known scale factor before reprocessing).
+// 3. Click-anywhere-on-the-strip overrides: clicking determines
+//    which third (t0/t24/t48) you clicked based on x-position,
+//    reprocesses just that raw image from your click, and pastes
+//    the corrected segment back into the strip. Loops so you can
+//    correct multiple segments in one review pass.
+// 4. Real Cancel button cannot be safely intercepted without
+//    try/catch (confirmed unsupported on this ImageJ install) -
+//    clicking it will still hard-abort with no cleanup. Instead,
+//    a "CANCEL - close all windows and stop" CHECKBOX is provided
+//    in the same dialog; checking it + clicking OK triggers a
+//    controlled close-everything-and-exit.
+// 5. The combined strip built during review IS the final grid cell
+//    for that XY - no redundant rebuild in automation mode.
 //
-// (carries forward from v7.1: click-to-override flow, toUnscaled
-//  fix, ternary fix, array-return fix, full manual mode, progress
-//  in dialog titles, QC checks, resultRow fix, Close All clean
-//  slate)
+// (carries forward from v7.2: builtCellTitles protection fix,
+//  toUnscaled fix, array-return fix, full manual mode unchanged,
+//  QC checks, resultRow fix, Close All clean slate)
 // ============================================================
 
 // --- ASK USER: AUTOMATION OR FULL MANUAL ---
 useAutomation = getBoolean(
     "Run automated detection first?\n\n" +
     "YES: auto-detect the migration front for all images, then review\n" +
-    "     each XY's 3 timepoints together - click any image you want\n" +
-    "     to correct, leave others alone.\n\n" +
+    "     each XY as one combined strip - click anywhere on it to\n" +
+    "     correct that timepoint.\n\n" +
     "NO: fully manual - click a point on every single image yourself."
 );
 
@@ -60,7 +64,7 @@ timepointLabels = newArray("t0hr", "t24hr", "t48hr");
 timepointHours  = newArray(0, 24, 48);
 numTimepoints = 3;
 
-// --- AUTO-DETECTION ANALYSIS VARIABLES (used only if useAutomation) ---
+// --- AUTO-DETECTION ANALYSIS VARIABLES ---
 sliceSize = 0.05;
 minDensityThreshold = 8;
 windowSize = 5;
@@ -79,10 +83,10 @@ cellGap = 16;
 gridMargin = 20;
 titleHeight = 50;
 
-// --- REVIEW WINDOW STACK POSITION (fixed, left side of screen) ---
-reviewStackX = 50;
-reviewStackY0 = 40;
-reviewStackYStep = 330;
+// --- REVIEW STRIP DISPLAY SETTINGS ---
+reviewStripMaxWidth = 1400;   // display width the strip is scaled down to fit
+reviewStripX = 50;
+reviewStripY = 50;
 
 // --- PROGRESS TRACKING ---
 totalImages = numXYPositions * numTimepoints * displayCondition.length;
@@ -118,7 +122,7 @@ for (c = 0; c < displayCondition.length; c++) {
     tpTokens = newArray(t0FolderToken[c], t24FolderToken[c], t48FolderToken[c]);
 
     modeLabel = " (FULL MANUAL)";
-    if (useAutomation) modeLabel = " (AUTO + CLICK-TO-OVERRIDE)";
+    if (useAutomation) modeLabel = " (AUTO + STRIP REVIEW)";
 
     print("");
     print("============================================================");
@@ -131,9 +135,6 @@ for (c = 0; c < displayCondition.length; c++) {
     failedCount = 0;
 
     cellTitles = newArray(numXYPositions);
-    // FIX: running list of ALL cell_XY## windows built so far this
-    // condition, so closeAllExcept() never destroys previously-built
-    // cells.
     builtCellTitles = newArray(0);
 
     imgWidth = 0;
@@ -217,81 +218,131 @@ for (c = 0; c < displayCondition.length; c++) {
         }
 
         // ------------------------------------------------------
-        // STEP 2 (AUTOMATION ONLY): fixed-position review + click-to-override
+        // STEP 2 (AUTOMATION ONLY): combined-strip review + click-to-override
         // ------------------------------------------------------
+        cellFinalTitle = "";
+
         if (useAutomation) {
 
-            // FIX: protect this XY's 3 windows AND every previously-built
-            // cell_XY## composite from being closed.
             protectedTitles = newArray(0);
             for (t = 0; t < numTimepoints; t++) protectedTitles = appendArray(protectedTitles, processedTitles[t]);
             for (b = 0; b < builtCellTitles.length; b++) protectedTitles = appendArray(protectedTitles, builtCellTitles[b]);
             closeAllExcept(protectedTitles);
 
-            openCount = 0;
+            validForStrip = 0;
             for (t = 0; t < numTimepoints; t++) {
-                if (processedTitles[t] != "" && isOpen(processedTitles[t])) openCount++;
+                if (processedTitles[t] != "" && isOpen(processedTitles[t])) validForStrip++;
             }
 
-            if (openCount > 0) {
-                // FIX: stack the 3 windows vertically at a fixed screen
-                // position instead of using run("Tile").
-                stackY = reviewStackY0;
+            if (validForStrip > 0) {
+                // Build the full-resolution master strip (this becomes
+                // the final grid cell too - no rebuild needed later).
+                masterStripTitle = buildMasterStrip(xyString, processedTitles, imgWidth, imgHeight, withinCellGap, numTimepoints);
+
+                // Individual annotated windows no longer needed - we
+                // reprocess from disk (xyFilePaths) on override.
                 for (t = 0; t < numTimepoints; t++) {
-                    if (processedTitles[t] != "" && isOpen(processedTitles[t])) {
-                        selectWindow(processedTitles[t]);
-                        moveTo(reviewStackX, stackY);
-                        stackY = stackY + reviewStackYStep;
-                    }
+                    closeIfOpen(processedTitles[t]);
                 }
 
-                for (t = 0; t < numTimepoints; t++) {
-                    if (processedTitles[t] != "" && isOpen(processedTitles[t])) selectWindow(processedTitles[t]);
-                }
-                setTool("point");
+                cancelled = false;
+                reviewing = true;
 
-                reviewLabel = "XY" + xyString + " (" + xy + "/" + numXYPositions + ") - " +
-                               imagesDone + "/" + totalImages + " images done";
+                while (reviewing) {
+                    dispArr = makeDisplayCopy(masterStripTitle, reviewStripMaxWidth);
+                    displayTitle = dispArr[0];
+                    scaleFactor = dispArr[1];
 
-                waitForUser(reviewLabel,
-                    "Auto-detected lines shown for t0/t24/t48 (stacked on the left).\n\n" +
-                    "To correct any image, click ONE point on it at the true\n" +
-                    "migration front. Leave images alone to keep their\n" +
-                    "auto-detected line.\n\n" +
-                    "Click OK when done.");
+                    selectWindow(displayTitle);
+                    moveTo(reviewStripX, reviewStripY);
+                    setTool("point");
 
-                for (t = 0; t < numTimepoints; t++) {
-                    if (processedTitles[t] == "" || !isOpen(processedTitles[t])) continue;
+                    reviewLabel = "XY" + xyString + " (" + xy + "/" + numXYPositions + ") - " +
+                                   imagesDone + "/" + totalImages + " images done";
 
-                    selectWindow(processedTitles[t]);
-                    if (selectionType() == 10) {
-                        getSelectionCoordinates(xpts, ypts);
-                        clickedY = ypts[0];
-                        run("Select None");
+                    Dialog.create(reviewLabel);
+                    Dialog.addMessage(
+                        "Click ONE point anywhere on the strip to correct that\n" +
+                        "timepoint's line (t0 | t24 | t48, left to right).\n\n" +
+                        "Leave it unclicked and check 'Done' to move on.\n\n" +
+                        "NOTE: the window's own Cancel button (if shown) cannot\n" +
+                        "be safely intercepted and will abort everything with no\n" +
+                        "cleanup - use the checkbox below instead."
+                    );
+                    Dialog.addCheckbox("Done reviewing this XY (no more corrections)", false);
+                    Dialog.addCheckbox("CANCEL - close all windows and stop", false);
+                    Dialog.show();
+                    doneFlag = Dialog.getCheckbox();
+                    cancelFlag = Dialog.getCheckbox();
 
-                        closeIfOpen(processedTitles[t]);
-                        open(xyFilePaths[t]);
-                        rawTitle = getTitle();
+                    if (cancelFlag) {
+                        cancelled = true;
+                        reviewing = false;
+                    } else {
+                        selectWindow(displayTitle);
+                        clickedSomething = (selectionType() == 10);
 
-                        newPercent = applyOverrideLine(rawTitle, clickedY, bgSigma, lineWidth, isBottomUp);
+                        if (clickedSomething) {
+                            getSelectionCoordinates(xpts, ypts);
+                            clickXDisp = xpts[0];
+                            clickYDisp = ypts[0];
+                            run("Select None");
 
-                        if (isOpen("annotated")) {
-                            selectWindow("annotated");
-                            annotatedTitle = "xy" + xyString + "_" + timepointLabels[t];
-                            if (isOpen(annotatedTitle)) closeIfOpen(annotatedTitle);
-                            rename(annotatedTitle);
-                            processedTitles[t] = annotatedTitle;
-                            xyPercents[t] = newPercent;
-                            print("XY" + xyString + " | " + timepointLabels[t] + " | OVERRIDDEN (clicked) | percent=" + d2s(newPercent, 2));
-                        } else {
-                            print("WARNING: override failed to produce annotated window for XY" + xyString + " " + timepointLabels[t] + " - keeping original auto value.");
+                            // Convert display click back to full-resolution coordinates
+                            clickXFull = clickXDisp / scaleFactor;
+                            clickYFull = clickYDisp / scaleFactor;
+
+                            tSeg = floor(clickXFull / (imgWidth + withinCellGap));
+                            if (tSeg < 0) tSeg = 0;
+                            if (tSeg > numTimepoints - 1) tSeg = numTimepoints - 1;
+
+                            segStartX = tSeg * (imgWidth + withinCellGap);
+                            localY = clickYFull;
+                            if (localY < 0) localY = 0;
+                            if (localY > imgHeight) localY = imgHeight;
+
+                            open(xyFilePaths[tSeg]);
+                            rawTitle = getTitle();
+
+                            newPercent = applyOverrideLine(rawTitle, localY, bgSigma, lineWidth, isBottomUp);
+
+                            if (isOpen("annotated")) {
+                                // Paste the corrected segment into the master strip
+                                selectWindow("annotated");
+                                run("Select All");
+                                run("Copy");
+
+                                selectWindow(masterStripTitle);
+                                makeRectangle(segStartX, 0, imgWidth, imgHeight);
+                                run("Paste");
+                                run("Select None");
+
+                                xyPercents[tSeg] = newPercent;
+                                print("XY" + xyString + " | " + timepointLabels[tSeg] + " | OVERRIDDEN (clicked) | percent=" + d2s(newPercent, 2));
+                            } else {
+                                print("WARNING: override failed for XY" + xyString + " " + timepointLabels[tSeg] + " - keeping prior value.");
+                            }
+
+                            closeIfOpen("annotated");
+                            closeIfOpen(rawTitle);
                         }
 
-                        closeIfOpen(rawTitle);
-                    } else {
-                        run("Select None");
+                        closeIfOpen(displayTitle);
+
+                        if (doneFlag && !clickedSomething) reviewing = false;
+                        // If doneFlag is checked AND a click happened, loop once
+                        // more with a fresh display so the user can visually
+                        // confirm the correction before truly finishing.
                     }
                 }
+
+                if (cancelled) {
+                    closeIfOpen(masterStripTitle);
+                    run("Close All");
+                    exit("Cancelled by user during XY" + xyString + " review.");
+                }
+
+                cellFinalTitle = masterStripTitle;
             }
         }
 
@@ -319,51 +370,26 @@ for (c = 0; c < displayCondition.length; c++) {
         }
 
         // ------------------------------------------------------
-        // STEP 3: build this XY's cell strip
+        // STEP 3: build cell strip (MANUAL MODE ONLY - automation
+        // mode already produced its final strip in Step 2 above)
         // ------------------------------------------------------
-        validInCell = 0;
-        for (t = 0; t < numTimepoints; t++) {
-            if (processedTitles[t] != "" && processedTitles[t] != 0) validInCell++;
-        }
-
-        if (validInCell == 0) {
-            cellTitles[idx] = "";
+        if (useAutomation) {
+            cellTitles[idx] = cellFinalTitle;
+            if (cellFinalTitle != "") builtCellTitles = appendArray(builtCellTitles, cellFinalTitle);
         } else {
-            cellWidth = (imgWidth * numTimepoints) + (withinCellGap * (numTimepoints - 1));
-            cellHeight = imgHeight + cellLabelHeight;
-
-            newImage("cell_XY" + xyString, "RGB white", cellWidth, cellHeight, 1);
-            cellCanvas = getTitle();
-
-            xOff = 0;
+            validInCell = 0;
             for (t = 0; t < numTimepoints; t++) {
-                if (processedTitles[t] == "" || processedTitles[t] == 0 || !isOpen(processedTitles[t])) {
-                    xOff = xOff + imgWidth + withinCellGap;
-                    continue;
-                }
-                selectWindow(processedTitles[t]);
-                run("Select All");
-                run("Copy");
-
-                selectWindow(cellCanvas);
-                makeRectangle(xOff, 0, imgWidth, imgHeight);
-                run("Paste");
-                run("Select None");
-
-                xOff = xOff + imgWidth + withinCellGap;
-                close(processedTitles[t]);
+                if (processedTitles[t] != "" && processedTitles[t] != 0) validInCell++;
             }
 
-            selectWindow(cellCanvas);
-            setColor(0, 0, 0);
-            setFont("SansSerif", 16, "bold");
-            labelText = "(XY" + xyString + ")";
-            labelWidth = getStringWidth(labelText);
-            drawString(labelText, (cellWidth / 2) - (labelWidth / 2), imgHeight + 18);
-
-            cellTitles[idx] = cellCanvas;
-            // FIX: track this cell so future closeAllExcept() calls protect it
-            builtCellTitles = appendArray(builtCellTitles, cellCanvas);
+            if (validInCell == 0) {
+                cellTitles[idx] = "";
+            } else {
+                masterStripTitle = buildMasterStrip(xyString, processedTitles, imgWidth, imgHeight, withinCellGap, numTimepoints);
+                for (t = 0; t < numTimepoints; t++) closeIfOpen(processedTitles[t]);
+                cellTitles[idx] = masterStripTitle;
+                builtCellTitles = appendArray(builtCellTitles, masterStripTitle);
+            }
         }
     }
 
@@ -648,6 +674,72 @@ function appendArray(arr, value) {
     return newArr;
 }
 
+// Builds a full-resolution combined strip (t0|t24|t48 side by side
+// with a gap and an "(XY##)" label underneath) from the 3 currently-
+// open processedTitles windows. Returns the strip's window title.
+// Does NOT close the source windows - caller's responsibility.
+function buildMasterStrip(xyString, processedTitles, imgWidth, imgHeight, withinCellGap, numTimepoints) {
+    cellWidth = (imgWidth * numTimepoints) + (withinCellGap * (numTimepoints - 1));
+    cellHeight = imgHeight + 24;
+
+    newImage("cell_XY" + xyString, "RGB white", cellWidth, cellHeight, 1);
+    cellCanvas = getTitle();
+
+    xOff = 0;
+    for (t = 0; t < numTimepoints; t++) {
+        if (processedTitles[t] == "" || processedTitles[t] == 0 || !isOpen(processedTitles[t])) {
+            xOff = xOff + imgWidth + withinCellGap;
+            continue;
+        }
+        selectWindow(processedTitles[t]);
+        run("Select All");
+        run("Copy");
+
+        selectWindow(cellCanvas);
+        makeRectangle(xOff, 0, imgWidth, imgHeight);
+        run("Paste");
+        run("Select None");
+
+        xOff = xOff + imgWidth + withinCellGap;
+    }
+
+    selectWindow(cellCanvas);
+    setColor(0, 0, 0);
+    setFont("SansSerif", 16, "bold");
+    labelText = "(XY" + xyString + ")";
+    labelWidth = getStringWidth(labelText);
+    drawString(labelText, (cellWidth / 2) - (labelWidth / 2), imgHeight + 18);
+
+    return cellCanvas;
+}
+
+// Duplicates the master strip and resizes the duplicate down to fit
+// maxWidth for on-screen display. Returns [displayTitle, scaleFactor].
+// scaleFactor = displayWidth / fullResWidth - used to convert click
+// coordinates on the display copy back to full-resolution coordinates.
+function makeDisplayCopy(masterStripTitle, maxWidth) {
+    selectWindow(masterStripTitle);
+    fullW = getWidth();
+    fullH = getHeight();
+
+    scaleFactor = 1.0;
+    if (fullW > maxWidth) scaleFactor = maxWidth / fullW;
+
+    dispW = round(fullW * scaleFactor);
+    dispH = round(fullH * scaleFactor);
+
+    run("Duplicate...", "title=reviewDisplay");
+    selectWindow("reviewDisplay");
+    if (scaleFactor < 1.0) {
+        run("Size...", "width=" + dispW + " height=" + dispH + " interpolation=Bilinear");
+    }
+
+    return newArray("reviewDisplay", scaleFactor);
+}
+
+// Applies a manually-clicked Y position to a freshly processed raw
+// image. Returns percentOccupied, leaves "annotated" open at full
+// resolution for the caller to use/paste/rename.
 function applyOverrideLine(originalImg, clickedY, bgSigma, lineWidth, isBottomUp) {
 
     selectWindow(originalImg);
@@ -699,6 +791,7 @@ function applyOverrideLine(originalImg, clickedY, bgSigma, lineWidth, isBottomUp
     return percentOccupied;
 }
 
+// Manual point-click (full manual mode): returns [clickedY, percentOccupied].
 function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progressLabel, tpLabel) {
 
     selectWindow(originalImg);
@@ -769,6 +862,7 @@ function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progres
     return newArray(clickedY, percentOccupied);
 }
 
+// Automated density-based detection: returns [avgMigrationY_px, percentOccupied].
 function processImage(originalImg, sliceSize, minDensityThreshold, windowSize, particleSizeMin,
                        particleSizeMax, circularityMin, bgSigma, lineWidth, isBottomUp) {
 
