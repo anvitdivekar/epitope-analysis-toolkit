@@ -1,24 +1,58 @@
 // ============================================================
-// SCRATCH ASSAY - MASTER SCRIPT v8.2 - COMBINED-STRIP REVIEW
+// SCRATCH ASSAY - MASTER SCRIPT v11.1 - BUGFIXES + QOL IMPROVEMENTS
 // Jo Lab / Anvit Divekar
 //
-// CHANGE IN THIS VERSION:
-// - Switched from setTool("point") to setTool("multipoint") for
-//   strip review, so multiple points (up to 3, one per segment) can
-//   be placed in a single pass instead of each new click overwriting
-//   the last.
-// - Simplified back to ONE click round per XY: click 0-3 points,
-//   click OK once, all corrections apply immediately, move to next
-//   XY. Removed the repeated "done reviewing?" / "cancel?" prompt
-//   loop from v8.1 - one pass is enough now that multiple points
-//   can be placed at once.
-// - If multiple points land in the same segment (t0/t24/t48), the
-//   LAST point placed in that segment is used.
+// CHANGELOG
+// v11.1:
+//   [PATCH] Fixed two ternary-operator (?:) syntax errors that slipped
+//           into v11 despite the handoff doc's bug #5 warning that
+//           this ImageJ macro install has no ternary support. Both
+//           replaced with explicit if/else, matching the pattern
+//           already used correctly for `modeLabel` elsewhere in the
+//           script. Locations: [ITEM-10] summary header ("Mode: ..."
+//           line), and the reportError() call in Step 1 for the
+//           "annotated window never created" branch.
+// v11 (vs v10):
+//   [FIX-1]  Manual-mode "skip" no longer leaves an unlabeled raw
+//            duplicate in the grid - now draws a "SKIPPED" placeholder,
+//            same treatment as the automated 0-particle NO DATA case.
+//   [FIX-3]  Corrected stale comment on Step 3 (handles both automation
+//            and manual branches, not manual-only).
+//   [FIX-4]  Added a dimension-mismatch guard - warns (not halts) if any
+//            opened image's width/height differs from the first image
+//            processed, since grid math assumes uniform dimensions.
+//   [FIX-5]  QC log message now correctly labels a backward move that
+//            also exceeds jumpThreshold as "MIGRATION WENT BACKWARD"
+//            instead of "IMPLAUSIBLE JUMP".
+//   [CAL-CHECK] One-time calibration diagnostic at script start - prints
+//            whether the first opened TIFF has a non-unity pixel scale,
+//            since toUnscaled() combined with Analyze Particles' "pixel"
+//            flag could double-convert if the image is calibrated. Does
+//            NOT change detection math yet - just surfaces this so we
+//            can decide whether processImage() needs adjustment.
+//   [ITEM-6] Review dialog text now explicitly tells the user Enter/OK
+//            accepts all auto-detected values with no correction needed
+//            (no functional change - waitForUser() already treats Enter
+//            as equivalent to clicking OK).
+//   [ITEM-7] Auto-saves Results CSV and grid PNG to disk at the end of
+//            each condition.
+//   [ITEM-8] QC-excluded XYs get a red border + "QC EXCLUDED" stamp
+//            directly on the final grid image, not just in the log.
+//   [ITEM-9] Added showProgress() calls alongside existing text labels.
+//   [ITEM-10] Prints a configuration/summary header at the TOP of the
+//            log for each condition, before processing starts.
 //
-// (carries forward from v8.1: waitForUser non-modal fix, combined-
-//  strip review, auto-scaled display with coordinate conversion,
-//  builtCellTitles protection fix, toUnscaled fix, array-return
-//  fix, full manual mode unchanged, QC checks, resultRow fix,
+// STILL DEFERRED (not in this version):
+//   - Bug fix #2 (calibration double-conversion) - pending result of
+//     [CAL-CHECK] diagnostic output from a real run.
+//   - Item 2 (resume/checkpoint support) - biggest remaining lift,
+//     deferred until this version is confirmed working end-to-end.
+//
+// (carries forward from v10: race-condition uiSettleDelay waits;
+//  from v9: descriptive reportError() popups, window visibility
+//  management, stale-window-before-rename fix, multipoint
+//  click-to-override, single-pass strip review, toUnscaled fix,
+//  array-return fix, full manual mode, QC checks, resultRow fix,
 //  Close All clean slate)
 // ============================================================
 
@@ -30,6 +64,20 @@ useAutomation = getBoolean(
     "     per timepoint) to correct any/all of them, then OK.\n\n" +
     "NO: fully manual - click a point on every single image yourself."
 );
+
+// --- WINDOW VISIBILITY MODE ---
+Dialog.create("Window Visibility");
+Dialog.addMessage("How many completed XY strips do you want visible at once?\n" +
+    "(Older ones are moved off-screen, not closed - still used for\n" +
+    "the final grid.)");
+Dialog.addChoice("Visibility:", newArray("All visible (may clutter)", "Current + 1 prior (2 total)", "Current + 3 prior (4 total)"), "Current + 1 prior (2 total)");
+Dialog.show();
+visibilityChoice = Dialog.getChoice();
+
+visKeepCount = 2;
+if (visibilityChoice == "All visible (may clutter)") visKeepCount = -1;
+else if (visibilityChoice == "Current + 3 prior (4 total)") visKeepCount = 4;
+else visKeepCount = 2;
 
 // --- QC THRESHOLDS ---
 flatlineHighMin   = 70;
@@ -43,6 +91,9 @@ channel = "CH4";
 numXYPositions = 24;
 gridCols = 6;
 gridRows = 4;
+
+// [ITEM-7] --- OUTPUT PATH FOR AUTO-SAVED RESULTS/GRID ---
+outputRootPath = rootPath + "_analysis_output\\";
 
 // --- CONDITION CONFIG (NT only) ---
 displayCondition = newArray("NT");
@@ -80,9 +131,23 @@ reviewStripMaxWidth = 1400;
 reviewStripX = 50;
 reviewStripY = 50;
 
+// --- VISIBLE CELL-STRIP STACK POSITION ---
+visStackX = 50;
+visStackY0 = 50;
+visStackYGap = 40;
+offscreenX = 9000;
+offscreenY = 9000;
+
+// --- RACE-CONDITION SAFETY DELAY (milliseconds) ---
+uiSettleDelay = 50;
+
 // --- PROGRESS TRACKING ---
 totalImages = numXYPositions * numTimepoints * displayCondition.length;
 imagesDone = 0;
+
+// [FIX-4] --- DIMENSION MISMATCH TRACKING (set on first opened image) ---
+expectedWidth = -1;
+expectedHeight = -1;
 
 if (gridRows * gridCols != numXYPositions) {
     exit("ERROR: gridRows x gridCols != numXYPositions");
@@ -97,12 +162,63 @@ if (nImages > 0) {
     if (!proceed) exit("Cancelled by user.");
 }
 run("Close All");
+wait(uiSettleDelay);
 
 run("Clear Results");
 resultRow = 0;
 
 failureLog = newArray(0);
 qcLog = newArray(0);
+
+// [ITEM-7] --- ENSURE OUTPUT DIRECTORY EXISTS ---
+if (!File.exists(outputRootPath)) {
+    File.makeDirectory(outputRootPath);
+}
+
+// [CAL-CHECK] --- ONE-TIME CALIBRATION DIAGNOSTIC ---
+// Opens the first available source file (any condition/XY/timepoint)
+// purely to check pixel calibration, then closes it. Does not affect
+// processing. Just prints a warning if the image has a non-1:1 scale,
+// since processImage() uses toUnscaled() together with Analyze
+// Particles' "pixel" flag, which could double-convert coordinates if
+// the image is spatially calibrated.
+calCheckDone = false;
+for (cc = 0; cc < displayCondition.length && !calCheckDone; cc++) {
+    calBasePath = rootPath + displayCondition[cc] + "\\";
+    calTpTokens = newArray(t0FolderToken[cc], t24FolderToken[cc], t48FolderToken[cc]);
+    for (xx = 1; xx <= numXYPositions && !calCheckDone; xx++) {
+        calXYString = "" + xx;
+        if (xx < 10) calXYString = "0" + calXYString;
+        for (tt = 0; tt < numTimepoints && !calCheckDone; tt++) {
+            calFolderName = folderPrefix[cc] + "_" + calTpTokens[tt];
+            calFilePath = calBasePath + calFolderName + "\\XY" + calXYString + "\\Imageq_XY" + calXYString + "_" + channel + ".tif";
+            if (File.exists(calFilePath)) {
+                open(calFilePath);
+                wait(uiSettleDelay);
+                calTitle = getTitle();
+                getPixelSize(calUnit, calPixelWidth, calPixelHeight);
+                print("");
+                print("--- CALIBRATION CHECK (from " + calFilePath + ") ---");
+                if (calPixelWidth == 1.0 && calPixelHeight == 1.0 && calUnit == "pixel") {
+                    print("Image is uncalibrated (1 pixel/unit). toUnscaled() in processImage() is a no-op here - safe.");
+                } else {
+                    print("WARNING: Image IS calibrated - unit='" + calUnit + "', pixelWidth=" + calPixelWidth + ", pixelHeight=" + calPixelHeight + ".");
+                    print("processImage() calls toUnscaled() on a Y value that Analyze Particles already reported in PIXELS");
+                    print("(due to the 'pixel' flag). This may double-convert the migration front position for AUTO-DETECTED");
+                    print("timepoints only (manual/override clicks are unaffected). Recommend verifying against a known XY");
+                    print("before trusting automated percentages, or removing the toUnscaled() call.");
+                }
+                print("--------------------------------------------------------");
+                closeIfOpen(calTitle, uiSettleDelay);
+                calCheckDone = true;
+            }
+        }
+    }
+}
+if (!calCheckDone) {
+    print("");
+    print("CALIBRATION CHECK: No source file found to check (all paths missing?). Skipped.");
+}
 
 // ============================================================
 // LOOP OVER CONDITIONS (currently just NT)
@@ -120,6 +236,23 @@ for (c = 0; c < displayCondition.length; c++) {
     print("============================================================");
     print("CONDITION: " + condName + modeLabel);
     print("============================================================");
+
+    // [ITEM-10] --- TOP-OF-LOG CONFIG/SUMMARY HEADER ---
+    expectedFileCount = numXYPositions * numTimepoints;
+
+    // [PATCH v11.1] replaced ternary with if/else (no ternary support
+    // in this ImageJ macro install - see handoff bug #5 / v10 header).
+    modeLabelForHeader = "Full manual";
+    if (useAutomation) modeLabelForHeader = "Automated + strip review";
+
+    print("--- RUN CONFIG SUMMARY (" + condName + ") ---");
+    print("  XY positions: " + numXYPositions + "   Timepoints: " + numTimepoints + "   Expected files: " + expectedFileCount);
+    print("  Mode: " + modeLabelForHeader);
+    print("  QC thresholds: flatlineHighMin=" + flatlineHighMin + "  flatlineHighRange=" + flatlineHighRange +
+          "  jumpThreshold=" + jumpThreshold + "  backwardThreshold=" + backwardThreshold);
+    print("  Window visibility: " + visibilityChoice);
+    print("  Base path: " + basePath);
+    print("-------------------------------------------------------");
 
     percentTable = newArray(numXYPositions * numTimepoints);
     qcExcluded = newArray(numXYPositions * numTimepoints);
@@ -158,13 +291,29 @@ for (c = 0; c < displayCondition.length; c++) {
                 print("WARNING: File not found, skipping: " + filePath);
                 failureLog = appendArray(failureLog, condName + " | XY" + xyString + " | " + timepointLabels[t] + " | file not found");
                 imagesDone = imagesDone + 1;
+                showProgress(imagesDone / totalImages); // [ITEM-9]
                 processedTitles[t] = "";
                 xyPercents[t] = NaN;
                 continue;
             }
 
             open(filePath);
+            wait(uiSettleDelay);
             originalImg = getTitle();
+
+            // [FIX-4] --- DIMENSION MISMATCH CHECK ---
+            curW = getWidth();
+            curH = getHeight();
+            if (expectedWidth == -1) {
+                expectedWidth = curW;
+                expectedHeight = curH;
+            } else if (curW != expectedWidth || curH != expectedHeight) {
+                mismatchMsg = "DIMENSION MISMATCH: " + filePath + " is " + curW + "x" + curH +
+                              " but expected " + expectedWidth + "x" + expectedHeight +
+                              " (based on first image processed). Grid layout assumes uniform size - this may misalign.";
+                print("WARNING: " + mismatchMsg);
+                failureLog = appendArray(failureLog, condName + " | XY" + xyString + " | " + timepointLabels[t] + " | " + mismatchMsg);
+            }
 
             progressLabel = "XY" + xyString + " (" + xy + "/" + numXYPositions + ") - " +
                              (imagesDone) + "/" + totalImages + " images done";
@@ -172,25 +321,38 @@ for (c = 0; c < displayCondition.length; c++) {
             if (useAutomation) {
                 resultArr = processImage(originalImg, sliceSize, minDensityThreshold, windowSize,
                                           particleSizeMin, particleSizeMax, circularityMin, bgSigma,
-                                          lineWidth, isBottomUp);
+                                          lineWidth, isBottomUp, uiSettleDelay);
             } else {
-                resultArr = manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progressLabel, timepointLabels[t]);
+                resultArr = manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progressLabel, timepointLabels[t], uiSettleDelay);
             }
 
             yPos = resultArr[0];
             percentValue = resultArr[1];
 
-            if (isOpen("annotated")) {
-                selectWindow("annotated");
-                annotatedTitle = "xy" + xyString + "_" + timepointLabels[t];
-                if (isOpen(annotatedTitle)) closeIfOpen(annotatedTitle);
-                rename(annotatedTitle);
-                processedTitles[t] = annotatedTitle;
+            annotatedTitle = "xy" + xyString + "_" + timepointLabels[t];
 
-                imgWidth = getWidth();
-                imgHeight = getHeight();
+            if (isOpen("annotated")) {
+                closeIfOpen(annotatedTitle, uiSettleDelay);
+                if (isOpen("annotated")) {
+                    selectWindow("annotated");
+                    rename(annotatedTitle);
+                    wait(uiSettleDelay);
+                    processedTitles[t] = annotatedTitle;
+                    imgWidth = getWidth();
+                    imgHeight = getHeight();
+                } else {
+                    reportError("STEP 1 rename failed", condName, xyString, timepointLabels[t],
+                        "'annotated' window disappeared after closing stale duplicate '" + annotatedTitle + "'.");
+                    percentValue = NaN;
+                    processedTitles[t] = "";
+                }
             } else {
-                print("ERROR: 'annotated' window missing for XY" + xyString + " " + timepointLabels[t] + " -- skipping.");
+                // [PATCH v11.1] replaced ternary with if/else (no ternary
+                // support in this ImageJ macro install - see handoff bug #5).
+                missingFnName = "manualProcessImage().";
+                if (useAutomation) missingFnName = "processImage().";
+                reportError("STEP 1 processing", condName, xyString, timepointLabels[t],
+                    "'annotated' window was never created by " + missingFnName);
                 failureLog = appendArray(failureLog, condName + " | XY" + xyString + " | " + timepointLabels[t] + " | processing error: annotated window missing");
                 percentValue = NaN;
                 processedTitles[t] = "";
@@ -203,10 +365,11 @@ for (c = 0; c < displayCondition.length; c++) {
 
             xyPercents[t] = percentValue;
 
-            closeIfOpen("processing");
-            closeIfOpen(originalImg);
+            closeIfOpen("processing", uiSettleDelay);
+            closeIfOpen(originalImg, uiSettleDelay);
 
             imagesDone = imagesDone + 1;
+            showProgress(imagesDone / totalImages); // [ITEM-9]
         }
 
         // ------------------------------------------------------
@@ -219,7 +382,7 @@ for (c = 0; c < displayCondition.length; c++) {
             protectedTitles = newArray(0);
             for (t = 0; t < numTimepoints; t++) protectedTitles = appendArray(protectedTitles, processedTitles[t]);
             for (b = 0; b < builtCellTitles.length; b++) protectedTitles = appendArray(protectedTitles, builtCellTitles[b]);
-            closeAllExcept(protectedTitles);
+            closeAllExcept(protectedTitles, uiSettleDelay);
 
             validForStrip = 0;
             for (t = 0; t < numTimepoints; t++) {
@@ -230,7 +393,7 @@ for (c = 0; c < displayCondition.length; c++) {
                 masterStripTitle = buildMasterStrip(xyString, processedTitles, imgWidth, imgHeight, withinCellGap, numTimepoints);
 
                 for (t = 0; t < numTimepoints; t++) {
-                    closeIfOpen(processedTitles[t]);
+                    closeIfOpen(processedTitles[t], uiSettleDelay);
                 }
 
                 dispArr = makeDisplayCopy(masterStripTitle, reviewStripMaxWidth);
@@ -239,19 +402,20 @@ for (c = 0; c < displayCondition.length; c++) {
 
                 selectWindow(displayTitle);
                 moveTo(reviewStripX, reviewStripY);
-                // FIX: multipoint instead of point, so multiple clicks
-                // accumulate instead of overwriting each other.
                 setTool("multipoint");
                 run("Select None");
 
                 reviewLabel = "XY" + xyString + " (" + xy + "/" + numXYPositions + ") - " +
                                imagesDone + "/" + totalImages + " images done";
 
+                // [ITEM-6] Clarified that Enter/OK with no clicks accepts auto-detected values as-is.
                 waitForUser(reviewLabel,
                     "Click up to 3 points - one per segment (t0 | t24 | t48,\n" +
                     "left to right) - on whichever timepoint(s) you want to\n" +
                     "correct. Leave a segment unclicked to keep its\n" +
                     "auto-detected line.\n\n" +
+                    "Press Enter (or click OK) with NO points clicked to accept\n" +
+                    "all 3 auto-detected values as-is and move to the next XY.\n\n" +
                     "Click OK when done (single pass - moves to next XY).");
 
                 selectWindow(displayTitle);
@@ -260,8 +424,6 @@ for (c = 0; c < displayCondition.length; c++) {
                 if (hasPoints) {
                     getSelectionCoordinates(xpts, ypts);
 
-                    // Determine which segment each point belongs to, keep
-                    // the LAST point per segment if multiple land in one.
                     segClickY = newArray(numTimepoints);
                     segHasClick = newArray(numTimepoints);
                     for (t = 0; t < numTimepoints; t++) { segClickY[t] = -1; segHasClick[t] = 0; }
@@ -290,9 +452,10 @@ for (c = 0; c < displayCondition.length; c++) {
                         segStartX = t * (imgWidth + withinCellGap);
 
                         open(xyFilePaths[t]);
+                        wait(uiSettleDelay);
                         rawTitle = getTitle();
 
-                        newPercent = applyOverrideLine(rawTitle, segClickY[t], bgSigma, lineWidth, isBottomUp);
+                        newPercent = applyOverrideLine(rawTitle, segClickY[t], bgSigma, lineWidth, isBottomUp, uiSettleDelay);
 
                         if (isOpen("annotated")) {
                             selectWindow("annotated");
@@ -307,17 +470,18 @@ for (c = 0; c < displayCondition.length; c++) {
                             xyPercents[t] = newPercent;
                             print("XY" + xyString + " | " + timepointLabels[t] + " | OVERRIDDEN (clicked) | percent=" + d2s(newPercent, 2));
                         } else {
-                            print("WARNING: override failed for XY" + xyString + " " + timepointLabels[t] + " - keeping prior value.");
+                            reportError("STEP 2 override apply", condName, xyString, timepointLabels[t],
+                                "'annotated' window missing after applyOverrideLine() - keeping prior (auto-detected) value.");
                         }
 
-                        closeIfOpen("annotated");
-                        closeIfOpen(rawTitle);
+                        closeIfOpen("annotated", uiSettleDelay);
+                        closeIfOpen(rawTitle, uiSettleDelay);
                     }
                 } else {
                     run("Select None");
                 }
 
-                closeIfOpen(displayTitle);
+                closeIfOpen(displayTitle, uiSettleDelay);
                 cellFinalTitle = masterStripTitle;
             }
         }
@@ -346,7 +510,9 @@ for (c = 0; c < displayCondition.length; c++) {
         }
 
         // ------------------------------------------------------
-        // STEP 3: build cell strip (MANUAL MODE ONLY)
+        // STEP 3: build cell strip (handles BOTH automation and
+        // manual branches - [FIX-3] corrected from stale comment
+        // that previously said "MANUAL MODE ONLY")
         // ------------------------------------------------------
         if (useAutomation) {
             cellTitles[idx] = cellFinalTitle;
@@ -361,11 +527,16 @@ for (c = 0; c < displayCondition.length; c++) {
                 cellTitles[idx] = "";
             } else {
                 masterStripTitle = buildMasterStrip(xyString, processedTitles, imgWidth, imgHeight, withinCellGap, numTimepoints);
-                for (t = 0; t < numTimepoints; t++) closeIfOpen(processedTitles[t]);
+                for (t = 0; t < numTimepoints; t++) closeIfOpen(processedTitles[t], uiSettleDelay);
                 cellTitles[idx] = masterStripTitle;
                 builtCellTitles = appendArray(builtCellTitles, masterStripTitle);
             }
         }
+
+        // ------------------------------------------------------
+        // STEP 4: manage visibility of built cell strips
+        // ------------------------------------------------------
+        manageVisibility(builtCellTitles, visKeepCount, cellHeightForVis(imgHeight), visStackX, visStackY0, visStackYGap, offscreenX, offscreenY);
     }
 
     // ============================================================
@@ -397,37 +568,42 @@ for (c = 0; c < displayCondition.length; c++) {
             }
         }
 
+        // [FIX-5] Check backward-move FIRST (using signed diff), so a
+        // large backward move is labeled "MIGRATION WENT BACKWARD"
+        // rather than being caught by the jump check first and
+        // mislabeled "IMPLAUSIBLE JUMP". Both still result in exclusion
+        // either way - this only corrects the printed log message.
         if (!isNaN(v0) && !isNaN(v1)) {
             diff = v1 - v0;
-            if (abs(diff) > jumpThreshold) {
-                qcExcluded[idx*numTimepoints+1] = 1;
-                msg = "IMPLAUSIBLE JUMP t0->t24 (" + d2s(v0,1) + "% -> " + d2s(v1,1) + "%, delta=" + d2s(diff,1) + "pts) - t24 excluded";
-                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
-                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
-                qcReason[idx*numTimepoints+1] = qcReason[idx*numTimepoints+1] + ";jump t0-t24";
-            } else if ((v0 - v1) > backwardThreshold) {
+            if (diff < 0 && (v0 - v1) > backwardThreshold) {
                 qcExcluded[idx*numTimepoints+1] = 1;
                 msg = "MIGRATION WENT BACKWARD t0->t24 (" + d2s(v0,1) + "% -> " + d2s(v1,1) + "%) - t24 excluded";
                 print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
                 qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
                 qcReason[idx*numTimepoints+1] = qcReason[idx*numTimepoints+1] + ";backward t0-t24";
+            } else if (abs(diff) > jumpThreshold) {
+                qcExcluded[idx*numTimepoints+1] = 1;
+                msg = "IMPLAUSIBLE JUMP t0->t24 (" + d2s(v0,1) + "% -> " + d2s(v1,1) + "%, delta=" + d2s(diff,1) + "pts) - t24 excluded";
+                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
+                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
+                qcReason[idx*numTimepoints+1] = qcReason[idx*numTimepoints+1] + ";jump t0-t24";
             }
         }
 
         if (!isNaN(v1) && !isNaN(v2)) {
             diff2 = v2 - v1;
-            if (abs(diff2) > jumpThreshold) {
-                qcExcluded[idx*numTimepoints+2] = 1;
-                msg = "IMPLAUSIBLE JUMP t24->t48 (" + d2s(v1,1) + "% -> " + d2s(v2,1) + "%, delta=" + d2s(diff2,1) + "pts) - t48 excluded";
-                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
-                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
-                qcReason[idx*numTimepoints+2] = qcReason[idx*numTimepoints+2] + ";jump t24-t48";
-            } else if ((v1 - v2) > backwardThreshold) {
+            if (diff2 < 0 && (v1 - v2) > backwardThreshold) {
                 qcExcluded[idx*numTimepoints+2] = 1;
                 msg = "MIGRATION WENT BACKWARD t24->t48 (" + d2s(v1,1) + "% -> " + d2s(v2,1) + "%) - t48 excluded";
                 print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
                 qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
                 qcReason[idx*numTimepoints+2] = qcReason[idx*numTimepoints+2] + ";backward t24-t48";
+            } else if (abs(diff2) > jumpThreshold) {
+                qcExcluded[idx*numTimepoints+2] = 1;
+                msg = "IMPLAUSIBLE JUMP t24->t48 (" + d2s(v1,1) + "% -> " + d2s(v2,1) + "%, delta=" + d2s(diff2,1) + "pts) - t48 excluded";
+                print("QC WARNING [" + condName + " XY" + xyString + "]: " + msg);
+                qcLog = appendArray(qcLog, condName + " | XY" + xyString + " | " + msg);
+                qcReason[idx*numTimepoints+2] = qcReason[idx*numTimepoints+2] + ";jump t24-t48";
             }
         }
     }
@@ -470,7 +646,13 @@ for (c = 0; c < displayCondition.length; c++) {
 
     for (idx = 0; idx < numXYPositions; idx++) {
         cellTitle = cellTitles[idx];
-        if (cellTitle == "" || !isOpen(cellTitle)) continue;
+        if (cellTitle == "" || !isOpen(cellTitle)) {
+            if (cellTitle != "") {
+                reportError("GRID ASSEMBLY", condName, "" + (idx+1), "(all timepoints)",
+                    "Expected cell window '" + cellTitle + "' not found - this XY will be blank in the final grid.");
+            }
+            continue;
+        }
 
         row = floor(idx / gridCols);
         col = idx % gridCols;
@@ -487,7 +669,27 @@ for (c = 0; c < displayCondition.length; c++) {
         run("Paste");
         run("Select None");
 
+        // [ITEM-8] --- QC EXCLUSION VISUAL MARKER ---
+        // If any timepoint for this XY was QC-excluded, draw a red
+        // border around the whole cell plus a small stamp so it's
+        // obvious at a glance without checking the log.
+        xyExcludedAny = false;
+        for (t = 0; t < numTimepoints; t++) {
+            if (qcExcluded[idx*numTimepoints+t] == 1) xyExcludedAny = true;
+        }
+        if (xyExcludedAny) {
+            selectWindow(fullGrid);
+            setColor(255, 0, 0);
+            setLineWidth(4);
+            drawRect(xPos, yPos, cellWidthFinal, cellHeightFinal);
+            setLineWidth(1);
+            setFont("SansSerif", 14, "bold");
+            stampText = "QC EXCLUDED";
+            drawString(stampText, xPos + 6, yPos + 16);
+        }
+
         close(cellTitle);
+        wait(uiSettleDelay);
     }
 
     selectWindow(fullGrid);
@@ -590,6 +792,17 @@ for (c = 0; c < displayCondition.length; c++) {
     } else {
         print("Average per-XY total change (" + condName + "): insufficient data");
     }
+
+    // [ITEM-7] --- AUTO-SAVE RESULTS CSV + GRID PNG FOR THIS CONDITION ---
+    resultsCsvPath = outputRootPath + condName + "_results.csv";
+    gridPngPath = outputRootPath + "FullGrid_" + condName + ".png";
+
+    saveAs("Results", resultsCsvPath);
+    print("AUTO-SAVED Results table: " + resultsCsvPath);
+
+    selectWindow(fullGrid);
+    saveAs("PNG", gridPngPath);
+    print("AUTO-SAVED Grid panel: " + gridPngPath);
 }
 
 // ============================================================
@@ -620,14 +833,15 @@ if (qcLog.length == 0) {
 // HELPER FUNCTIONS
 // ============================================================
 
-function closeIfOpen(title) {
+function closeIfOpen(title, delay) {
     if (title != "" && isOpen(title)) {
         selectWindow(title);
         close();
+        wait(delay);
     }
 }
 
-function closeAllExcept(keepTitles) {
+function closeAllExcept(keepTitles, delay) {
     imgList = getList("image.titles");
     for (i = 0; i < imgList.length; i++) {
         title = imgList[i];
@@ -638,6 +852,7 @@ function closeAllExcept(keepTitles) {
         if (!keep) {
             selectWindow(title);
             close();
+            wait(delay);
         }
     }
 }
@@ -647,6 +862,53 @@ function appendArray(arr, value) {
     for (i = 0; i < arr.length; i++) newArr[i] = arr[i];
     newArr[arr.length] = value;
     return newArr;
+}
+
+function reportError(step, condName, xyString, tpLabel, detail) {
+    imgList = getList("image.titles");
+    openWindowsStr = "";
+    for (i = 0; i < imgList.length; i++) {
+        openWindowsStr = openWindowsStr + "  - " + imgList[i] + "\n";
+    }
+    if (imgList.length == 0) openWindowsStr = "  (none)\n";
+
+    msg = "STEP: " + step + "\n" +
+          "CONDITION: " + condName + "\n" +
+          "XY: " + xyString + "\n" +
+          "TIMEPOINT: " + tpLabel + "\n\n" +
+          "DETAIL: " + detail + "\n\n" +
+          "Currently open windows:\n" + openWindowsStr +
+          "\nThis item will be skipped (marked NaN) and processing continues.";
+
+    showMessage("Processing Error - " + step, msg);
+    print("ERROR [" + step + "] XY" + xyString + " " + tpLabel + ": " + detail);
+}
+
+function cellHeightForVis(imgHeight) {
+    return imgHeight + 24;
+}
+
+function manageVisibility(builtCellTitles, keepCount, cellHeight, stackX, stackY0, stackYGap, offX, offY) {
+    if (keepCount == -1) return;
+
+    n = builtCellTitles.length;
+    startVisibleIdx = n - keepCount;
+    if (startVisibleIdx < 0) startVisibleIdx = 0;
+
+    stackY = stackY0;
+    for (i = 0; i < n; i++) {
+        title = builtCellTitles[i];
+        if (!isOpen(title)) continue;
+
+        if (i >= startVisibleIdx) {
+            selectWindow(title);
+            moveTo(stackX, stackY);
+            stackY = stackY + cellHeight + stackYGap;
+        } else {
+            selectWindow(title);
+            moveTo(offX, offY);
+        }
+    }
 }
 
 function buildMasterStrip(xyString, processedTitles, imgWidth, imgHeight, withinCellGap, numTimepoints) {
@@ -704,29 +966,34 @@ function makeDisplayCopy(masterStripTitle, maxWidth) {
     return newArray("reviewDisplay", scaleFactor);
 }
 
-function applyOverrideLine(originalImg, clickedY, bgSigma, lineWidth, isBottomUp) {
+function applyOverrideLine(originalImg, clickedY, bgSigma, lineWidth, isBottomUp, delay) {
 
     selectWindow(originalImg);
     run("Duplicate...", "title=processing");
+    wait(delay);
     selectWindow("processing");
 
     run("Duplicate...", "title=background");
+    wait(delay);
     run("Gaussian Blur...", "sigma=" + bgSigma);
     selectWindow("processing");
     imageCalculator("Subtract", "processing", "background");
     close("background");
+    wait(delay);
 
     run("Enhance Contrast...", "saturated=0.35 normalize");
     run("8-bit");
 
     selectWindow(originalImg);
     run("Duplicate...", "title=annotated");
+    wait(delay);
     run("RGB Color");
     imgH = getHeight();
     imgW = getWidth();
 
     selectWindow("processing");
     close();
+    wait(delay);
 
     selectWindow("annotated");
     makeLine(0, clickedY, imgW, clickedY);
@@ -735,10 +1002,13 @@ function applyOverrideLine(originalImg, clickedY, bgSigma, lineWidth, isBottomUp
     run("Select None");
 
     run("Flatten");
+    wait(delay);
     flattenedTitle = getTitle();
     close("annotated");
+    wait(delay);
     selectWindow(flattenedTitle);
     rename("annotated");
+    wait(delay);
 
     if (!isBottomUp) {
         percentOccupied = (clickedY / imgH) * 100;
@@ -755,29 +1025,34 @@ function applyOverrideLine(originalImg, clickedY, bgSigma, lineWidth, isBottomUp
     return percentOccupied;
 }
 
-function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progressLabel, tpLabel) {
+function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progressLabel, tpLabel, delay) {
 
     selectWindow(originalImg);
     run("Duplicate...", "title=processing");
+    wait(delay);
     selectWindow("processing");
 
     run("Duplicate...", "title=background");
+    wait(delay);
     run("Gaussian Blur...", "sigma=" + bgSigma);
     selectWindow("processing");
     imageCalculator("Subtract", "processing", "background");
     close("background");
+    wait(delay);
 
     run("Enhance Contrast...", "saturated=0.35 normalize");
     run("8-bit");
 
     selectWindow(originalImg);
     run("Duplicate...", "title=annotated");
+    wait(delay);
     run("RGB Color");
     imgH = getHeight();
     imgW = getWidth();
 
     selectWindow("processing");
     close();
+    wait(delay);
 
     selectWindow("annotated");
     run("Select None");
@@ -791,7 +1066,30 @@ function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progres
         "Click OK without clicking a point to SKIP this image.");
 
     if (selectionType() == -1) {
+        // [FIX-1] Manual skip: previously returned here leaving
+        // "annotated" as an unlabeled, unflattened raw duplicate that
+        // silently ended up in the strip/grid looking like a normal
+        // result. Now draws an explicit SKIPPED placeholder, same
+        // treatment as the automated 0-particle NO DATA case, then
+        // flattens/renames through the normal path so the caller's
+        // isOpen("annotated") check still succeeds correctly.
+        selectWindow("annotated");
+        setColor(255, 0, 0);
+        setFont("SansSerif", 24, "bold");
+        drawString("SKIPPED", (imgW / 2) - (getStringWidth("SKIPPED") / 2), imgH / 2);
+        setFont("SansSerif", 14, "bold");
+        drawString("(no point clicked)", (imgW / 2) - (getStringWidth("(no point clicked)") / 2), (imgH / 2) + 24);
+
         run("Select None");
+        run("Flatten");
+        wait(delay);
+        flattenedTitle = getTitle();
+        close("annotated");
+        wait(delay);
+        selectWindow(flattenedTitle);
+        rename("annotated");
+        wait(delay);
+
         return newArray(-1, -1);
     }
 
@@ -805,10 +1103,13 @@ function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progres
     run("Select None");
 
     run("Flatten");
+    wait(delay);
     flattenedTitle = getTitle();
     close("annotated");
+    wait(delay);
     selectWindow(flattenedTitle);
     rename("annotated");
+    wait(delay);
 
     if (!isBottomUp) {
         percentOccupied = (clickedY / imgH) * 100;
@@ -826,17 +1127,20 @@ function manualProcessImage(originalImg, bgSigma, lineWidth, isBottomUp, progres
 }
 
 function processImage(originalImg, sliceSize, minDensityThreshold, windowSize, particleSizeMin,
-                       particleSizeMax, circularityMin, bgSigma, lineWidth, isBottomUp) {
+                       particleSizeMax, circularityMin, bgSigma, lineWidth, isBottomUp, delay) {
 
     selectWindow(originalImg);
     run("Duplicate...", "title=processing");
+    wait(delay);
     selectWindow("processing");
 
     run("Duplicate...", "title=background");
+    wait(delay);
     run("Gaussian Blur...", "sigma=" + bgSigma);
     selectWindow("processing");
     imageCalculator("Subtract", "processing", "background");
     close("background");
+    wait(delay);
 
     run("Enhance Contrast...", "saturated=0.35 normalize");
     run("8-bit");
@@ -850,6 +1154,7 @@ function processImage(originalImg, sliceSize, minDensityThreshold, windowSize, p
 
     selectWindow(originalImg);
     run("Duplicate...", "title=annotated");
+    wait(delay);
     run("RGB Color");
     imgH = getHeight();
     imgW = getWidth();
@@ -863,6 +1168,7 @@ function processImage(originalImg, sliceSize, minDensityThreshold, windowSize, p
         drawString("(0 particles detected)", (imgW / 2) - (getStringWidth("(0 particles detected)") / 2), (imgH / 2) + 24);
         selectWindow("processing");
         close();
+        wait(delay);
         return newArray(-1, -1);
     }
 
@@ -937,10 +1243,13 @@ function processImage(originalImg, sliceSize, minDensityThreshold, windowSize, p
     run("Select None");
 
     run("Flatten");
+    wait(delay);
     flattenedTitle = getTitle();
     close("annotated");
+    wait(delay);
     selectWindow(flattenedTitle);
     rename("annotated");
+    wait(delay);
 
     if (!isBottomUp) {
         percentOccupied = (avgMigrationY_px / imgH) * 100;
@@ -956,5 +1265,6 @@ function processImage(originalImg, sliceSize, minDensityThreshold, windowSize, p
 
     selectWindow("processing");
     close();
+    wait(delay);
     return newArray(avgMigrationY_px, percentOccupied);
 }
